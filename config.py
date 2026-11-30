@@ -17,6 +17,7 @@ class Config:
     mc_username: str
     mc_password: str
     reconnect_delay: float
+    max_chat_length: int
     aternos_username: str
     aternos_password: str
     aternos_session: str
@@ -73,13 +74,17 @@ def load_config() -> Config:
     try:
         port = int(os.getenv("MC_PORT", "15629"))
         reconnect_delay = float(os.getenv("MC_RECONNECT_DELAY", "30"))
+        max_chat_length = int(os.getenv("MC_MAX_CHAT_LENGTH", "1000"))
     except ValueError as exc:
-        raise ValueError("MC_PORT and MC_RECONNECT_DELAY must be numeric.") from exc
+        raise ValueError(
+            "MC_PORT, MC_RECONNECT_DELAY, and MC_MAX_CHAT_LENGTH must be numeric."
+        ) from exc
 
     if not 1 <= port <= 65535:
         raise ValueError("MC_PORT must be between 1 and 65535.")
     if reconnect_delay <= 0:
         raise ValueError("MC_RECONNECT_DELAY must be greater than zero.")
+    max_chat_length = max(200, min(2000, max_chat_length))
 
     mc_host = os.getenv("MC_HOST", "nexusforever.aternos.me").strip()
     default_subdomain = mc_host.split(".")[0].strip()
@@ -98,6 +103,7 @@ def load_config() -> Config:
         mc_username=os.getenv("MC_USERNAME", "MCLogger").strip(),
         mc_password=_required("MC_PASSWORD"),
         reconnect_delay=reconnect_delay,
+        max_chat_length=max_chat_length,
         aternos_username=os.getenv("ATERNOS_USERNAME", "").strip(),
         aternos_password=os.getenv("ATERNOS_PASSWORD", "").strip(),
         aternos_session=_clean_cookie(os.getenv("ATERNOS_SESSION", "")),
@@ -107,5 +113,4 @@ def load_config() -> Config:
         panel_url=os.getenv("PANEL_URL", "").strip().rstrip("/"),
         panel_api_key=os.getenv("PANEL_API_KEY", "").strip(),
         panel_server_id=os.getenv("PANEL_SERVER_ID", "").strip(),
-            )
-    
+    )
