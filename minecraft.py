@@ -26,13 +26,14 @@ log = logging.getLogger("mclogger.minecraft")
 
 _MOUSE_GCD = 0.1468
 _BRAND_CHANNEL = "minecraft:brand"
+_REGISTER_CHANNEL = "minecraft:register"
+_VANILLA_CHAT_MAX = 250  # Safe margin under Minecraft's hard 256-char chat packet cap
 
 
 def _install_protobot_memory_optimizer() -> None:
     """
     Cache protobot's builtin block-state AABB table so it is parsed once per
-    process instead of blocking the event loop for 10+ seconds and allocating
-    ~150MB of duplicate AABB objects on every reconnect attempt.
+    process instead of blocking the event loop or duplicating ~150MB on reconnects.
     """
     try:
         import protobot.world as pb_world
@@ -101,6 +102,48 @@ def _prune_world_chunks(bot) -> None:
                 for key in stale_keys:
                     store.pop(key, None)
                 gc.collect()
+
+
+def _split_chat_for_minecraft(author: str, content: str, max_total: int = 1000) -> list[str]:
+    """
+    Split a Discord message (up to 1,000 characters) along word boundaries
+    into <= 250-character Minecraft chat packets so the server never disconnects
+    for exceeding the 256-character protocol cap.
+    """
+    clean_author = author.strip() or "User"
+    text = content.strip()[:max_total]
+    if not text:
+        return []
+
+    first_prefix = f"[Discord] {clean_author}: "
+    cont_prefix = f"[Discord] {clean_author} (cont.): "
+
+    if len(first_prefix) + len(text) <= _VANILLA_CHAT_MAX:
+        return [f"{first_prefix}{text}"]
+
+    chunks: list[str] = []
+    remaining = text
+    is_first = True
+
+    while remaining:
+        prefix = first_prefix if is_first else cont_prefix
+        avail = max(40, _VANILLA_CHAT_MAX - len(prefix))
+
+        if len(remaining) <= avail:
+            chunks.append(f"{prefix}{remaining}")
+            break
+
+        cut = remaining.rfind(" ", 0, avail + 1)
+        if cut < int(avail * 0.45):
+            cut = avail
+
+        part = remaining[:cut].rstrip()
+        remaining = remaining[cut:].lstrip()
+        if part:
+            chunks.append(f"{prefix}{part}")
+        is_first = False
+
+    return chunks
 
 
 _LANG_URLS = (
@@ -567,26 +610,50 @@ def render_chat_component(component: Any) -> str:
 
 class SmartAFKSession(BotSession):
     """
-    Vanilla-emulated Smart AFK tailored for a 5x3 bedrock enclosure.
-    Emulates vanilla brand/loaded/tick-end packets and prunes distant chunks
-    to stay well within container RAM limits.
+    Human-emulated Smart AFK tailored for a 5x3 bedrock enclosure.
+    Emulates vanilla brand/settings/loaded/tick-end packets, natural reading
+    idle pauses, bell-curve mouse movement, crouch greetings, adjacent hotbar
+    scrolling, and 3x3 chunk pruning.
     """
 
     async def _send_vanilla_emulation_handshake(self, bot) -> None:
-        """Send vanilla client brand and player_loaded packets if supported."""
+        """Send vanilla client brand, plugin register, client settings, and player_loaded."""
         if getattr(bot, "_mclogger_vanilla_emulated", False):
             return
         bot._mclogger_vanilla_emulated = True
 
-        try:
-            brand_bytes = b"\x07vanilla"
-            send_plugin = getattr(bot, "send_plugin_message", None)
-            if callable(send_plugin):
-                res = send_plugin(_BRAND_CHANNEL, brand_bytes)
+        send_plugin = getattr(bot, "send_plugin_message", None)
+        if callable(send_plugin):
+            try:
+                res = send_plugin(_BRAND_CHANNEL, b"\x07vanilla")
                 if inspect.isawaitable(res):
                     await res
-        except Exception:
-            pass
+            except Exception:
+                pass
+            try:
+                res = send_plugin(_REGISTER_CHANNEL, b"minecraft:brand")
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                pass
+
+        for settings_attr in ("send_client_settings", "set_client_settings"):
+            fn = getattr(bot, settings_attr, None)
+            if callable(fn):
+                try:
+                    res = fn(
+                        locale="en_US",
+                        view_distance=8,
+                        chat_mode=0,
+                        chat_colors=True,
+                        displayed_skin_parts=0x7F,
+                        main_hand=1,
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+                break
 
         try:
             packets = getattr(getattr(bot, "version", None), "packets", None)
@@ -606,11 +673,11 @@ class SmartAFKSession(BotSession):
         except Exception:
             pass
 
-    async def _maybe_player_gesture(self, bot) -> None:
-        """Perform a subtle player gesture (arm swing or hotbar change) if supported."""
+    async def _maybe_player_gesture(self, bot, current_slot: int) -> int:
+        """Perform a natural player gesture (arm swing or adjacent hotbar scroll)."""
         try:
             roll = random.random()
-            if roll < 0.65:
+            if roll < 0.55:
                 for attr in ("swing_arm", "send_swing_arm", "arm_swing"):
                     fn = getattr(bot, attr, None)
                     if callable(fn):
@@ -619,16 +686,21 @@ class SmartAFKSession(BotSession):
                             await res
                         break
             else:
-                slot = random.randint(0, 8)
+                # Real players scroll 1 slot left/right or return to slot 0 (sword/food)
+                if random.random() < 0.35:
+                    next_slot = 0
+                else:
+                    next_slot = (current_slot + random.choice((-1, 1))) % 9
                 for attr in ("set_held_item", "send_held_item_change", "select_slot"):
                     fn = getattr(bot, attr, None)
                     if callable(fn):
-                        res = fn(slot)
+                        res = fn(next_slot)
                         if inspect.isawaitable(res):
                             await res
-                        break
+                        return next_slot
         except Exception:
             pass
+        return current_slot
 
     async def _tick_loop(self, bot) -> None:
         world_event = getattr(bot, "world_ready", None)
@@ -648,21 +720,23 @@ class SmartAFKSession(BotSession):
         await self._send_vanilla_emulation_handshake(bot)
 
         log.info(
-            "Vanilla client emulation active: %s, player_loaded, client_tick_end(0x0d) (mouse GCD=%.4f°).",
+            "Human vanilla emulation active: %s, %s, client_tick_end(0x0d), mouse GCD=%.4f°.",
             _BRAND_CHANNEL,
+            _REGISTER_CHANNEL,
             _MOUSE_GCD,
         )
-        log.info("Minecraft vanilla-emulated Smart AFK tick loop started.")
+        log.info("Minecraft human-emulated Smart AFK tick loop started.")
 
         now = time.monotonic()
         next_state_change = now
-        next_look_change = now
-        next_gesture = now + random.uniform(4.0, 11.0)
+        next_look_change = now + random.uniform(0.8, 2.5)
+        next_gesture = now + random.uniform(6.0, 18.0)
         next_mem_prune = now + 5.0
         last_pos_check = now
 
         last_pos = (float(bot.player.x), float(bot.player.z))
         stuck_since: float | None = None
+        wall_pause_until = 0.0
 
         forward = 0.0
         strafe = 0.0
@@ -670,9 +744,15 @@ class SmartAFKSession(BotSession):
         sneak = False
         sprint = False
         jump_until = 0.0
+        crouch_greet_until = 0.0
+        current_slot = 0
 
-        target_yaw = float(getattr(bot.player, "yaw", 0.0))
-        target_pitch = 0.0
+        start_yaw = float(getattr(bot.player, "yaw", 0.0))
+        start_pitch = float(getattr(bot.player, "pitch", 0.0))
+        target_yaw = start_yaw
+        target_pitch = start_pitch
+        look_start_time = now
+        look_duration = 0.45
 
         while not bot.closed.is_set() and not self._stop.is_set():
             now = time.monotonic()
@@ -683,72 +763,106 @@ class SmartAFKSession(BotSession):
                 next_mem_prune = now + 10.0
 
             if afk_enabled:
-                if now >= next_state_change:
+                # Pause briefly if we just bumped a wall before turning away
+                if now < wall_pause_until:
+                    forward, strafe, sprint = 0.0, 0.0, False
+                elif now >= next_state_change:
                     choice = random.random()
-                    if choice < 0.25:
+                    if choice < 0.36:
+                        # Calm human idle / reading chat pause (4.5s - 14s)
                         forward, strafe, sneak, sprint = 0.0, 0.0, False, False
-                        next_state_change = now + random.uniform(1.2, 4.0)
-                    elif choice < 0.58:
+                        next_state_change = now + random.uniform(4.5, 14.0)
+                    elif choice < 0.64:
+                        # Natural short walk / reposition
                         forward = 1.0
-                        strafe = random.choice((0.0, 0.0, -0.5, 0.5))
+                        strafe = random.choice((0.0, 0.0, -0.45, 0.45))
                         sneak = False
-                        sprint = random.random() < 0.25
-                        next_state_change = now + random.uniform(1.0, 2.8)
-                    elif choice < 0.75:
+                        sprint = random.random() < 0.20
+                        next_state_change = now + random.uniform(1.1, 2.7)
+                    elif choice < 0.79:
+                        # Side-step or small step back
                         forward = random.choice((-1.0, 0.0))
                         strafe = random.choice((-1.0, 1.0)) if forward == 0.0 else 0.0
                         sneak = False
                         sprint = False
-                        next_state_change = now + random.uniform(0.8, 2.0)
-                    elif choice < 0.90:
-                        forward = random.choice((0.0, 0.5, -0.5))
-                        strafe = random.choice((0.0, -0.5, 0.5))
+                        next_state_change = now + random.uniform(0.8, 1.9)
+                    elif choice < 0.92:
+                        # Sneak or classic Minecraft double-crouch greeting
+                        forward = random.choice((0.0, 0.0, 0.4))
+                        strafe = random.choice((0.0, -0.4, 0.4))
                         sneak = True
                         sprint = False
-                        next_state_change = now + random.uniform(0.9, 2.4)
+                        if random.random() < 0.45:
+                            crouch_greet_until = now + random.uniform(0.7, 1.1)
+                        next_state_change = now + random.uniform(1.0, 2.4)
                     else:
+                        # Casual hop
                         forward = random.choice((0.0, 1.0))
-                        strafe = random.choice((0.0, -0.5, 0.5))
+                        strafe = random.choice((0.0, -0.4, 0.4))
                         sneak = False
                         sprint = False
-                        jump_until = now + random.uniform(0.25, 0.55)
-                        next_state_change = now + random.uniform(1.0, 2.2)
-
-                    if random.random() < 0.22:
-                        jump_until = max(jump_until, now + random.uniform(0.15, 0.35))
+                        jump_until = now + random.uniform(0.20, 0.42)
+                        next_state_change = now + random.uniform(1.0, 2.1)
 
                 jump = now < jump_until
 
+                # Double-tap sneak greeting pattern (crouch -> stand -> crouch)
+                effective_sneak = sneak
+                if now < crouch_greet_until:
+                    phase = (crouch_greet_until - now) % 0.45
+                    effective_sneak = phase > 0.20
+
+                # Pick a new natural gaze target (sometimes subtle, sometimes a wide glance)
                 if now >= next_look_change:
                     cur_yaw = float(getattr(bot.player, "yaw", 0.0))
-                    target_yaw = (cur_yaw + random.uniform(-110.0, 110.0)) % 360.0
-                    target_pitch = random.uniform(-28.0, 32.0)
-                    next_look_change = now + random.uniform(1.4, 4.8)
+                    cur_pitch = float(getattr(bot.player, "pitch", 0.0))
+                    start_yaw = cur_yaw
+                    start_pitch = cur_pitch
 
+                    if random.random() < 0.65:
+                        # Subtle human glance (looking at nearby player/chat/block)
+                        target_yaw = (cur_yaw + random.uniform(-35.0, 35.0)) % 360.0
+                        target_pitch = max(-35.0, min(35.0, cur_pitch + random.uniform(-12.0, 14.0)))
+                        look_duration = random.uniform(0.25, 0.55)
+                        next_look_change = now + random.uniform(2.5, 7.5)
+                    else:
+                        # Wider room scan
+                        target_yaw = (cur_yaw + random.uniform(-125.0, 125.0)) % 360.0
+                        target_pitch = random.uniform(-24.0, 28.0)
+                        look_duration = random.uniform(0.45, 0.90)
+                        next_look_change = now + random.uniform(3.0, 9.0)
+
+                    look_start_time = now
+
+                # Smooth bell-curve (smoothstep) mouse interpolation quantized to 0.1468° GCD
                 try:
                     if not bot.closed.is_set():
                         cur_yaw = float(getattr(bot.player, "yaw", 0.0))
                         cur_pitch = float(getattr(bot.player, "pitch", 0.0))
-                        yaw_diff = ((target_yaw - cur_yaw + 180.0) % 360.0) - 180.0
-                        pitch_diff = target_pitch - cur_pitch
+                        elapsed = now - look_start_time
+                        if elapsed <= look_duration + 0.15:
+                            t = max(0.0, min(1.0, elapsed / max(0.05, look_duration)))
+                            ease = t * t * (3.0 - 2.0 * t)
+                            total_yaw_delta = ((target_yaw - start_yaw + 180.0) % 360.0) - 180.0
+                            desired_yaw = (start_yaw + total_yaw_delta * ease) % 360.0
+                            desired_pitch = start_pitch + (target_pitch - start_pitch) * ease
 
-                        if abs(yaw_diff) > 1.2 or abs(pitch_diff) > 1.2:
                             dy = _quantize_mouse_angle(
-                                max(-16.0, min(16.0, yaw_diff * 0.32))
+                                ((desired_yaw - cur_yaw + 180.0) % 360.0) - 180.0
                             )
-                            dp = _quantize_mouse_angle(
-                                max(-9.0, min(9.0, pitch_diff * 0.32))
-                            )
-                            step_yaw = (cur_yaw + dy) % 360.0
-                            step_pitch = max(-85.0, min(85.0, cur_pitch + dp))
-                            await bot.send_look(step_yaw, step_pitch)
+                            dp = _quantize_mouse_angle(desired_pitch - cur_pitch)
+                            if abs(dy) >= _MOUSE_GCD or abs(dp) >= _MOUSE_GCD:
+                                step_yaw = (cur_yaw + dy) % 360.0
+                                step_pitch = max(-85.0, min(85.0, cur_pitch + dp))
+                                await bot.send_look(step_yaw, step_pitch)
                 except Exception:
                     log.debug("Smart AFK look interpolation skipped.", exc_info=True)
 
                 if now >= next_gesture and not bot.closed.is_set():
-                    await self._maybe_player_gesture(bot)
-                    next_gesture = now + random.uniform(4.5, 14.0)
+                    current_slot = await self._maybe_player_gesture(bot, current_slot)
+                    next_gesture = now + random.uniform(7.0, 22.0)
 
+                # Human-paced wall detection inside 5x3 enclosure
                 if now - last_pos_check >= 0.35:
                     cur_pos = (float(bot.player.x), float(bot.player.z))
                     dist = math.hypot(
@@ -762,13 +876,20 @@ class SmartAFKSession(BotSession):
                             stuck_since = now
                         elif now - stuck_since >= 0.65:
                             cur_yaw = float(getattr(bot.player, "yaw", 0.0))
-                            turn_offset = random.uniform(115.0, 245.0)
-                            target_yaw = (cur_yaw + turn_offset) % 360.0
-                            target_pitch = random.uniform(-18.0, 22.0)
-                            forward = -forward if forward != 0.0 else 1.0
-                            strafe = random.choice((-1.0, 0.0, 1.0))
-                            if random.random() < 0.4:
-                                jump_until = now + 0.25
+                            cur_pitch = float(getattr(bot.player, "pitch", 0.0))
+                            start_yaw = cur_yaw
+                            start_pitch = cur_pitch
+                            target_yaw = (cur_yaw + random.uniform(105.0, 255.0)) % 360.0
+                            target_pitch = random.uniform(-15.0, 20.0)
+                            look_start_time = now
+                            look_duration = random.uniform(0.35, 0.70)
+
+                            # Pause 0.25s-0.55s like a human noticing a wall before walking away
+                            wall_pause_until = now + random.uniform(0.25, 0.55)
+                            forward = 1.0
+                            strafe = random.choice((-0.4, 0.0, 0.4))
+                            sprint = False
+                            next_state_change = now + random.uniform(1.2, 2.4)
                             stuck_since = None
                     else:
                         stuck_since = None
@@ -783,7 +904,7 @@ class SmartAFKSession(BotSession):
                                 forward=forward,
                                 strafe=strafe,
                                 jump=jump,
-                                sneak=sneak,
+                                sneak=effective_sneak,
                                 sprint=sprint,
                             )
                         )
@@ -808,7 +929,7 @@ class SmartAFKSession(BotSession):
 
 
 class MinecraftController:
-    """Manages the Minecraft connection, random-world guard, and Discord chat bridge."""
+    """Manages the Minecraft connection, random-world guard, and 1000-char chat bridge."""
 
     def __init__(
         self,
@@ -829,6 +950,7 @@ class MinecraftController:
         self.session: SmartAFKSession | None = None
         self._login_started: set[int] = set()
         self._outgoing_messages: dict[str, float] = {}
+        self._chat_send_lock = asyncio.Lock()
         self._explicit_stop: bool = False
         self._watchdog_task: asyncio.Task | None = None
         self._world_guard_task: asyncio.Task | None = None
@@ -1058,21 +1180,28 @@ class MinecraftController:
 
         try:
             _prune_world_chunks(bot)
+
+            # Natural human reaction pause (1.4s - 2.9s) before typing /login
+            await asyncio.sleep(random.uniform(1.4, 2.9))
+            if bot.closed.is_set():
+                return
+
             command = f"/login {self.config.mc_password}"
             await bot.send_command(command)
 
             log.info("Sent EasyAuth login command.")
 
-            await asyncio.sleep(2.0)
+            # Natural pause after login before starting human AFK movement
+            await asyncio.sleep(random.uniform(1.5, 2.5))
 
             if not bot.closed.is_set():
                 self._continuous_attempt = 0
                 bot._mclogger_afk_enabled = True
 
-                log.info("Smart AFK enabled.")
+                log.info("Human Smart AFK enabled.")
 
                 await self.discord.log_to_discord(
-                    "🔐 Minecraft login command sent; Smart AFK enabled."
+                    "🔐 Minecraft login command sent; Human Smart AFK enabled."
                 )
 
         except Exception as exc:
@@ -1164,6 +1293,10 @@ class MinecraftController:
         author: str,
         content: str,
     ) -> bool:
+        """
+        Relay a Discord message (up to 1,000 chars) into Minecraft by splitting
+        on word boundaries into <= 250-char packets with human typing delays.
+        """
         session = self.session
         bot = session.bot if session is not None else None
 
@@ -1174,25 +1307,41 @@ class MinecraftController:
         ):
             return False
 
-        outgoing = f"[Discord] {author}: {content}"
-        outgoing = outgoing[:256]
-
-        try:
-            await bot.send_message(outgoing)
-
-            self._outgoing_messages[outgoing] = time.monotonic()
-            self._prune_outgoing()
-
-            return True
-
-        except Exception:
-            log.exception(
-                "Could not relay Discord message to Minecraft."
-            )
+        packets = _split_chat_for_minecraft(
+            author,
+            content,
+            max_total=self.config.max_chat_length,
+        )
+        if not packets:
             return False
 
+        async with self._chat_send_lock:
+            try:
+                # Brief human typing delay before sending the first line
+                await asyncio.sleep(random.uniform(0.35, 0.75))
+
+                for idx, packet_text in enumerate(packets):
+                    if bot.closed.is_set():
+                        return idx > 0
+
+                    self._outgoing_messages[packet_text] = time.monotonic()
+                    self._prune_outgoing()
+                    await bot.send_message(packet_text)
+
+                    # Natural human pause between split chunks so anti-spam never triggers
+                    if idx + 1 < len(packets):
+                        await asyncio.sleep(random.uniform(0.90, 1.35))
+
+                return True
+
+            except Exception:
+                log.exception(
+                    "Could not relay Discord message to Minecraft."
+                )
+                return False
+
     def _prune_outgoing(self) -> None:
-        cutoff = time.monotonic() - 10.0
+        cutoff = time.monotonic() - 15.0
 
         self._outgoing_messages = {
             message: sent_at
@@ -1227,7 +1376,6 @@ class MinecraftController:
         if "ban" in reason_text.casefold():
             self.discord.aternos.known_banned = True
 
-        # Wake the Aternos auto-supervisor immediately so it checks ban & server state
         self.discord.aternos.trigger_immediate_check()
 
         log.warning(
