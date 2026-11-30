@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import urllib.error
 import urllib.request
 
@@ -16,6 +17,7 @@ from minecraft import MinecraftController
 log = logging.getLogger("mclogger.discord")
 
 BOT_ACTIVITY_NAME = "Nexus SMP!"
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 class MCLoggerDiscord(commands.Bot):
@@ -152,11 +154,11 @@ class MCLoggerDiscord(commands.Bot):
             except Exception:
                 log.exception("Unexpected error in Aternos auto-supervisor loop.")
 
-            await self.aternos.wait_for_next_cycle(timeout=45.0)
+            await self.aternos.wait_for_next_cycle(min_s=45.0, max_s=85.0)
 
     async def setup_hook(self) -> None:
         # -----------------------------------------------------
-        # Slash commands (/start and /unban removed; handled by Auto-Supervisor)
+        # Slash commands
         # -----------------------------------------------------
 
         async def ping(interaction: discord.Interaction):
@@ -212,8 +214,8 @@ class MCLoggerDiscord(commands.Bot):
                 interaction,
                 "**🤖 About MCLogger**\n"
                 "MCLogger is a 24/7 Minecraft-to-Discord bridge and automated server companion. "
-                "It relays live in-game chat, join/leave logs, advancements, deaths, and admin notices "
-                "directly to Discord, keeps your server active with human-like Smart AFK movement, "
+                "It relays live in-game chat (up to 1,000 characters), join/leave logs, advancements, deaths, "
+                "and admin notices directly to Discord, keeps your server active with human-emulated Smart AFK, "
                 "and automatically monitors server & ban status in the background.\n\n"
                 "👨‍💻 **Developer:** `@thepixelriftx`\n"
                 "🔗 **GitHub Repository:** https://github.com/Pranab-dev/MCLogger",
@@ -229,8 +231,8 @@ class MCLoggerDiscord(commands.Bot):
                 "`/restart` — Restart the MCLogger backend.\n"
                 "`/about` — View information about MCLogger, its developer, and GitHub repo.\n"
                 "`/help` — Show this command list.\n\n"
-                "Send a message in the configured Minecraft channel "
-                "to relay it in-game.",
+                f"Send a message (up to {self.config.max_chat_length} characters) in the configured "
+                "Minecraft channel to relay it in-game.",
                 ephemeral=True,
             )
 
@@ -274,11 +276,8 @@ class MCLoggerDiscord(commands.Bot):
             )
         )
 
-        # Start Minecraft connection manager and background Aternos auto-supervisor.
         await self.minecraft.start()
         self._supervisor_task = asyncio.create_task(self._aternos_supervisor_loop())
-
-        # Synchronize Discord slash commands.
         await self.tree.sync()
 
     async def _restart_backend(self) -> None:
@@ -317,7 +316,7 @@ class MCLoggerDiscord(commands.Bot):
         await self._apply_permanent_presence()
 
     # ---------------------------------------------------------
-    # Discord -> Minecraft
+    # Discord -> Minecraft (up to 1,000 characters)
     # ---------------------------------------------------------
 
     async def on_message(
@@ -330,12 +329,13 @@ class MCLoggerDiscord(commands.Bot):
         if message.channel.id != self.config.minecraft_channel_id:
             return
 
-        content = message.content.strip()
+        # Normalize newlines/whitespace so Minecraft never rejects \n as illegal chat chars
+        content = _WHITESPACE_RE.sub(" ", message.content).strip()
 
         if not content:
             return
 
-        content = content[:200]
+        content = content[: self.config.max_chat_length]
 
         sent = await self.minecraft.send_discord_chat(
             str(message.author.display_name),
