@@ -15,7 +15,7 @@ from minecraft import MinecraftController
 
 log = logging.getLogger("mclogger.discord")
 
-BOT_ACTIVITY_NAME = "Playing Nexus SMP!"
+BOT_ACTIVITY_NAME = "Nexus SMP!"
 
 
 class MCLoggerDiscord(commands.Bot):
@@ -34,6 +34,7 @@ class MCLoggerDiscord(commands.Bot):
         self.aternos = AternosManager(config)
         self.minecraft = MinecraftController(self, config)
         self.restart_requested: bool = False
+        self._supervisor_task: asyncio.Task | None = None
 
     async def _apply_permanent_presence(self) -> None:
         """Keep the bot's Discord status locked to 'Playing Nexus SMP!'."""
@@ -89,11 +90,6 @@ class MCLoggerDiscord(commands.Bot):
         interaction: discord.Interaction,
         ephemeral: bool = False,
     ) -> bool:
-        """
-        Safely defer an interaction. If Discord's 3-second window expired due to
-        container CPU lag during chunk parsing, return False so the command still
-        runs and posts its reply to the channel instead of crashing.
-        """
         try:
             await interaction.response.defer(ephemeral=ephemeral)
             return True
@@ -115,7 +111,6 @@ class MCLoggerDiscord(commands.Bot):
         ephemeral: bool = False,
         deferred: bool = False,
     ) -> None:
-        """Send a slash command response with automatic channel fallback on expired tokens."""
         try:
             if deferred:
                 await interaction.followup.send(content, ephemeral=ephemeral)
@@ -138,9 +133,30 @@ class MCLoggerDiscord(commands.Bot):
             except discord.HTTPException:
                 log.exception("Could not send fallback command response to channel.")
 
+    async def _aternos_supervisor_loop(self) -> None:
+        """
+        Background panel loop:
+        Checks if MCLogger is in-game. If not, unbans MCLogger first (if banned)
+        and then starts the Aternos server (if offline).
+        """
+        await asyncio.sleep(10.0)
+        while not self.is_closed():
+            try:
+                in_game = self.minecraft.is_in_game()
+                actions = await self.aternos.run_supervisor_step(in_game)
+                for notice in actions:
+                    log.info(notice)
+                    await self.log_to_discord(notice)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                log.exception("Unexpected error in Aternos auto-supervisor loop.")
+
+            await self.aternos.wait_for_next_cycle(timeout=45.0)
+
     async def setup_hook(self) -> None:
         # -----------------------------------------------------
-        # Slash commands
+        # Slash commands (/start and /unban removed; handled by Auto-Supervisor)
         # -----------------------------------------------------
 
         async def ping(interaction: discord.Interaction):
@@ -154,7 +170,9 @@ class MCLoggerDiscord(commands.Bot):
             deferred = await self._safe_defer(interaction, ephemeral=True)
 
             mc_status = self.minecraft.status_text()
-            aternos_status, ban_status = await self.aternos.get_status_report()
+            aternos_status, ban_status, supervisor_status = (
+                await self.aternos.get_status_report()
+            )
 
             await self._safe_send(
                 interaction,
@@ -162,42 +180,11 @@ class MCLoggerDiscord(commands.Bot):
                 f"Discord: 🟢 Online\n"
                 f"Minecraft Bot: {mc_status}\n"
                 f"Aternos Server: {aternos_status}\n"
-                f"Ban Status: {ban_status}",
+                f"Ban Status: {ban_status}\n"
+                f"Auto-Supervisor: {supervisor_status}",
                 ephemeral=True,
                 deferred=deferred,
             )
-
-        async def start_command(interaction: discord.Interaction):
-            deferred = await self._safe_defer(interaction, ephemeral=False)
-
-            ok, message = await self.aternos.start_server()
-            await self._safe_send(
-                interaction,
-                message,
-                ephemeral=False,
-                deferred=deferred,
-            )
-
-            if ok:
-                await self.log_to_discord(
-                    f"🚀 **{interaction.user}** triggered `/start` for `{self.config.mc_host}`."
-                )
-
-        async def unban_command(interaction: discord.Interaction):
-            deferred = await self._safe_defer(interaction, ephemeral=False)
-
-            ok, message = await self.aternos.unban_mclogger()
-            await self._safe_send(
-                interaction,
-                message,
-                ephemeral=False,
-                deferred=deferred,
-            )
-
-            if ok:
-                await self.log_to_discord(
-                    f"🔓 **{interaction.user}** unbanned **{self.config.mc_username}** via `/unban`."
-                )
 
         async def restart_command(interaction: discord.Interaction):
             if interaction.guild is None:
@@ -227,7 +214,7 @@ class MCLoggerDiscord(commands.Bot):
                 "MCLogger is a 24/7 Minecraft-to-Discord bridge and automated server companion. "
                 "It relays live in-game chat, join/leave logs, advancements, deaths, and admin notices "
                 "directly to Discord, keeps your server active with human-like Smart AFK movement, "
-                "and lets you manage Aternos startups and unbans right from Discord.\n\n"
+                "and automatically monitors server & ban status in the background.\n\n"
                 "👨‍💻 **Developer:** `@thepixelriftx`\n"
                 "🔗 **GitHub Repository:** https://github.com/Pranab-dev/MCLogger",
                 ephemeral=True,
@@ -238,9 +225,7 @@ class MCLoggerDiscord(commands.Bot):
                 interaction,
                 "**MC Logger commands**\n"
                 "`/ping` — Check Discord bot response.\n"
-                "`/status` — Check Discord, Minecraft, Aternos server, and Ban status.\n"
-                "`/start` — Start the Aternos server.\n"
-                "`/unban` — Unban MCLogger on Aternos if it is currently banned.\n"
+                "`/status` — Check Discord, Minecraft, Aternos, Ban, and Auto-Supervisor status.\n"
                 "`/restart` — Restart the MCLogger backend.\n"
                 "`/about` — View information about MCLogger, its developer, and GitHub repo.\n"
                 "`/help` — Show this command list.\n\n"
@@ -260,24 +245,8 @@ class MCLoggerDiscord(commands.Bot):
         self.tree.add_command(
             app_commands.Command(
                 name="status",
-                description="Show Discord, Minecraft, Aternos, and Ban status.",
+                description="Show Discord, Minecraft, Aternos, Ban, and Auto-Supervisor status.",
                 callback=status,
-            )
-        )
-
-        self.tree.add_command(
-            app_commands.Command(
-                name="start",
-                description="Start the Aternos Minecraft server.",
-                callback=start_command,
-            )
-        )
-
-        self.tree.add_command(
-            app_commands.Command(
-                name="unban",
-                description="Unban MCLogger on Aternos if banned by policy.",
-                callback=unban_command,
             )
         )
 
@@ -305,8 +274,9 @@ class MCLoggerDiscord(commands.Bot):
             )
         )
 
-        # Start Minecraft connection manager.
+        # Start Minecraft connection manager and background Aternos auto-supervisor.
         await self.minecraft.start()
+        self._supervisor_task = asyncio.create_task(self._aternos_supervisor_loop())
 
         # Synchronize Discord slash commands.
         await self.tree.sync()
@@ -501,5 +471,7 @@ class MCLoggerDiscord(commands.Bot):
     # ---------------------------------------------------------
 
     async def close(self) -> None:
+        if self._supervisor_task is not None and not self._supervisor_task.done():
+            self._supervisor_task.cancel()
         await self.minecraft.stop()
         await super().close()
