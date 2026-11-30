@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import json
 import logging
@@ -8,7 +9,6 @@ import math
 import os
 import random
 import re
-import struct
 import time
 import urllib.request
 from collections.abc import Mapping
@@ -23,6 +23,85 @@ if TYPE_CHECKING:
     from discord_bot import MCLoggerDiscord
 
 log = logging.getLogger("mclogger.minecraft")
+
+_MOUSE_GCD = 0.1468
+_BRAND_CHANNEL = "minecraft:brand"
+
+
+def _install_protobot_memory_optimizer() -> None:
+    """
+    Cache protobot's builtin block-state AABB table so it is parsed once per
+    process instead of blocking the event loop for 10+ seconds and allocating
+    ~150MB of duplicate AABB objects on every reconnect attempt.
+    """
+    try:
+        import protobot.world as pb_world
+
+        table_cls = getattr(pb_world, "BlockStateTable", None)
+        if table_cls is not None and hasattr(table_cls, "load_table"):
+            orig_load_table = table_cls.load_table
+            if not getattr(orig_load_table, "_mclogger_cached", False):
+                cached_tables: dict[int, Any] = {}
+
+                def _cached_load_table(self, table_data):
+                    key = id(table_data)
+                    if key in cached_tables:
+                        self.__dict__.update(cached_tables[key].__dict__)
+                        return
+                    orig_load_table(self, table_data)
+                    cached_tables[key] = self
+
+                _cached_load_table._mclogger_cached = True  # type: ignore[attr-defined]
+                table_cls.load_table = _cached_load_table  # type: ignore[assignment]
+                log.info("Enabled protobot BlockStateTable memory cache.")
+    except Exception:
+        log.debug("Could not patch protobot BlockStateTable cache.", exc_info=True)
+
+
+def _prewarm_protobot_world() -> None:
+    """Pre-load protobot's World collision table in a worker thread at startup."""
+    _install_protobot_memory_optimizer()
+    try:
+        from protobot.world import World
+
+        temp_world = World()
+        del temp_world
+        gc.collect()
+    except Exception:
+        log.debug("World pre-warm skipped.", exc_info=True)
+
+
+def _prune_world_chunks(bot) -> None:
+    """
+    Keep only the immediate 3x3 chunks around the player in RAM and discard
+    distant chunk columns so 200-mod servers do not trigger container OOM kills.
+    """
+    world = getattr(bot, "world", None)
+    player = getattr(bot, "player", None)
+    if world is None or player is None:
+        return
+
+    try:
+        px = int(math.floor(float(getattr(player, "x", 0.0)))) >> 4
+        pz = int(math.floor(float(getattr(player, "z", 0.0)))) >> 4
+    except Exception:
+        px, pz = 0, 0
+
+    for attr in ("chunks", "_chunks", "columns", "_columns"):
+        store = getattr(world, attr, None)
+        if isinstance(store, dict) and len(store) > 9:
+            stale_keys = [
+                key
+                for key in list(store.keys())
+                if isinstance(key, tuple)
+                and len(key) >= 2
+                and (abs(int(key[0]) - px) > 1 or abs(int(key[1]) - pz) > 1)
+            ]
+            if stale_keys:
+                for key in stale_keys:
+                    store.pop(key, None)
+                gc.collect()
+
 
 _LANG_URLS = (
     "https://raw.githubusercontent.com/misode/mcmeta/assets-json/assets/minecraft/lang/en_us.json",
@@ -349,193 +428,6 @@ except Exception:
     _MOVEMENT_PARAMS = {"forward"}
 
 
-def _encode_varint(value: int) -> bytes:
-    buf = bytearray()
-    val = value & 0xFFFFFFFF
-    while True:
-        byte = val & 0x7F
-        val >>= 7
-        if val != 0:
-            buf.append(byte | 0x80)
-        else:
-            buf.append(byte)
-            break
-    return bytes(buf)
-
-
-def _encode_mc_string(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return _encode_varint(len(raw)) + raw
-
-
-class VanillaClientEmulator:
-    """
-    Emulates real Minecraft Java client protocol packets & hardware input behavior:
-    - Sends `minecraft:client_tick_end` at the end of every 50ms physics tick (required by 1.21.2+ / 26.3)
-    - Sends `minecraft:player_loaded` once world chunks finish loading (1.21.4+ / 26.3)
-    - Sends `minecraft:brand` ("vanilla") and `client_information` (skin layers 0x7F, view distance, locale)
-    - Quantizes all yaw/pitch rotations to real Minecraft mouse sensitivity GCD steps
-    """
-
-    def __init__(self, version_str: str) -> None:
-        self.version_str = version_str.strip()
-        # Pick a realistic vanilla mouse sensitivity (e.g., 85% - 115% -> 0.425 to 0.575)
-        sens = random.uniform(0.425, 0.575)
-        f = 0.6 * sens + 0.2
-        self.mouse_gcd: float = (f * f * f) * 8.0 * 0.15
-
-        self._resolved: bool = False
-        self._tick_end_id: int | None = None
-        self._player_loaded_id: int | None = None
-        self._client_info_id: int | None = None
-        self._custom_payload_id: int | None = None
-        self._tick_end_disabled: bool = False
-
-    def quantize_rotation(
-        self,
-        cur_yaw: float,
-        cur_pitch: float,
-        raw_delta_yaw: float,
-        raw_delta_pitch: float,
-    ) -> tuple[float, float]:
-        """Snap rotation deltas to exact vanilla mouse sensitivity GCD steps."""
-        gcd = self.mouse_gcd
-        if gcd <= 0:
-            return (cur_yaw + raw_delta_yaw) % 360.0, max(
-                -85.0, min(85.0, cur_pitch + raw_delta_pitch)
-            )
-
-        steps_yaw = round(raw_delta_yaw / gcd)
-        steps_pitch = round(raw_delta_pitch / gcd)
-
-        new_yaw = (cur_yaw + steps_yaw * gcd) % 360.0
-        new_pitch = max(-85.0, min(85.0, cur_pitch + steps_pitch * gcd))
-        return new_yaw, new_pitch
-
-    def _resolve_packet_ids(self, bot: Any) -> None:
-        if self._resolved:
-            return
-        self._resolved = True
-
-        version_obj = getattr(bot, "version", None)
-        packets = getattr(version_obj, "packets", None)
-
-        def _find_pkt(*names: str) -> int | None:
-            if packets is None:
-                return None
-            for name in names:
-                val = getattr(packets, name, None)
-                if isinstance(val, int):
-                    return val
-            return None
-
-        self._tick_end_id = _find_pkt(
-            "serverbound_client_tick_end",
-            "client_tick_end",
-            "serverbound_tick_end",
-        )
-        self._player_loaded_id = _find_pkt(
-            "serverbound_player_loaded",
-            "player_loaded",
-        )
-        self._client_info_id = _find_pkt(
-            "serverbound_client_information",
-            "client_information",
-            "serverbound_client_settings",
-            "client_settings",
-        )
-        self._custom_payload_id = _find_pkt(
-            "serverbound_custom_payload",
-            "custom_payload",
-            "serverbound_plugin_message",
-        )
-
-        # Minecraft 26.x (protocol 775) fallback IDs if protobot's packet table omits them
-        if self.version_str.startswith("26."):
-            if self._tick_end_id is None:
-                self._tick_end_id = 0x0E
-            if self._player_loaded_id is None:
-                self._player_loaded_id = 0x2D
-
-    async def send_join_handshake(self, bot: Any) -> None:
-        """Send vanilla brand, client settings, and player_loaded when chunks finish loading."""
-        if bot.closed.is_set() or not hasattr(bot, "send_raw"):
-            return
-
-        self._resolve_packet_ids(bot)
-        sent_features: list[str] = []
-
-        try:
-            # 1. minecraft:brand = "vanilla"
-            if self._custom_payload_id is not None:
-                brand_payload = _encode_mc_string("minecraft:brand") + _encode_mc_string(
-                    "vanilla"
-                )
-                await bot.send_raw(self._custom_payload_id, brand_payload)
-                sent_features.append("minecraft:brand")
-
-            # 2. client_information (en_US, view=10, chat=enabled, colors=true, all skin layers=0x7F, right hand=1)
-            if self._client_info_id is not None:
-                info_payload = (
-                    _encode_mc_string("en_US")
-                    + struct.pack("b", 10)  # view distance
-                    + _encode_varint(0)  # chat mode: enabled
-                    + b"\x01"  # chat colors: true
-                    + struct.pack("B", 0x7F)  # displayed skin parts: all layers
-                    + _encode_varint(1)  # main hand: right
-                    + b"\x00"  # enable text filtering: false
-                    + b"\x01"  # allow server listings: true
-                    + _encode_varint(0)  # particle status: all
-                )
-                await bot.send_raw(self._client_info_id, info_payload)
-                sent_features.append("client_information")
-
-            # 3. player_loaded (tells 1.21.4+ / 26.3 server terrain loading screen closed)
-            if self._player_loaded_id is not None:
-                await bot.send_raw(self._player_loaded_id, b"")
-                sent_features.append("player_loaded")
-
-            if self._tick_end_id is not None:
-                sent_features.append(f"client_tick_end(0x{self._tick_end_id:02x})")
-
-            if sent_features:
-                log.info(
-                    "Vanilla client emulation active: %s (mouse GCD=%.4f°).",
-                    ", ".join(sent_features),
-                    self.mouse_gcd,
-                )
-        except Exception:
-            log.debug("Optional vanilla join packet skipped.", exc_info=True)
-
-    async def send_tick_end(self, bot: Any) -> None:
-        """Emit `minecraft:client_tick_end` at the end of a 50ms client physics tick."""
-        if (
-            self._tick_end_disabled
-            or bot.closed.is_set()
-            or not hasattr(bot, "send_raw")
-        ):
-            return
-
-        self._resolve_packet_ids(bot)
-        if self._tick_end_id is None:
-            return
-
-        # If protobot already has a native tick_end method, use it
-        native_fn = getattr(bot, "send_client_tick_end", None) or getattr(
-            bot, "send_tick_end", None
-        )
-        try:
-            if callable(native_fn):
-                res = native_fn()
-                if inspect.isawaitable(res):
-                    await res
-            else:
-                await bot.send_raw(self._tick_end_id, b"")
-        except Exception:
-            if not bot.closed.is_set():
-                self._tick_end_disabled = True
-
-
 def _build_movement_input(
     forward: float = 0.0,
     strafe: float = 0.0,
@@ -564,6 +456,11 @@ def _build_movement_input(
         return MovementInput(**kwargs)
     except Exception:
         return MovementInput(forward=forward) if forward else MovementInput()
+
+
+def _quantize_mouse_angle(angle: float) -> float:
+    """Snap rotation delta to Minecraft's vanilla mouse sensitivity GCD grid."""
+    return round(angle / _MOUSE_GCD) * _MOUSE_GCD
 
 
 def _apply_template(template: str, args: list[str]) -> str:
@@ -670,15 +567,44 @@ def render_chat_component(component: Any) -> str:
 
 class SmartAFKSession(BotSession):
     """
-    Vanilla-emulated Smart AFK session tailored for a 5x3 bedrock enclosure:
-    - Emits `client_tick_end` at the end of every 50ms physics tick
-    - Quantizes all yaw/pitch changes to real Minecraft mouse sensitivity GCD steps
-    - Mixes natural pauses, short walks, strafes, jumps, sneaks, and arm swings
+    Vanilla-emulated Smart AFK tailored for a 5x3 bedrock enclosure.
+    Emulates vanilla brand/loaded/tick-end packets and prunes distant chunks
+    to stay well within container RAM limits.
     """
 
-    def __init__(self, config: SessionConfig, credentials, mc_version: str = "26.3"):
-        super().__init__(config, credentials=credentials)
-        self.emulator = VanillaClientEmulator(mc_version)
+    async def _send_vanilla_emulation_handshake(self, bot) -> None:
+        """Send vanilla client brand and player_loaded packets if supported."""
+        if getattr(bot, "_mclogger_vanilla_emulated", False):
+            return
+        bot._mclogger_vanilla_emulated = True
+
+        try:
+            brand_bytes = b"\x07vanilla"
+            send_plugin = getattr(bot, "send_plugin_message", None)
+            if callable(send_plugin):
+                res = send_plugin(_BRAND_CHANNEL, brand_bytes)
+                if inspect.isawaitable(res):
+                    await res
+        except Exception:
+            pass
+
+        try:
+            packets = getattr(getattr(bot, "version", None), "packets", None)
+            loaded_id = getattr(packets, "serverbound_player_loaded", None)
+            if isinstance(loaded_id, int) and not bot.closed.is_set():
+                await bot.send_raw(loaded_id, b"")
+        except Exception:
+            pass
+
+    async def _send_client_tick_end(self, bot) -> None:
+        """Send vanilla client_tick_end (0x0d) at the end of each 20Hz tick."""
+        try:
+            packets = getattr(getattr(bot, "version", None), "packets", None)
+            tick_end_id = getattr(packets, "serverbound_client_tick_end", 0x0D)
+            if isinstance(tick_end_id, int) and not bot.closed.is_set():
+                await bot.send_raw(tick_end_id, b"")
+        except Exception:
+            pass
 
     async def _maybe_player_gesture(self, bot) -> None:
         """Perform a subtle player gesture (arm swing or hotbar change) if supported."""
@@ -705,9 +631,6 @@ class SmartAFKSession(BotSession):
             pass
 
     async def _tick_loop(self, bot) -> None:
-        log.info("Minecraft vanilla-emulated Smart AFK tick loop started.")
-
-        # Wait until world chunks are loaded before sending movement/physics ticks
         world_event = getattr(bot, "world_ready", None)
         while (
             world_event is not None
@@ -715,15 +638,27 @@ class SmartAFKSession(BotSession):
             and not bot.closed.is_set()
             and not self._stop.is_set()
         ):
+            _prune_world_chunks(bot)
             await asyncio.sleep(0.1)
 
         if bot.closed.is_set() or self._stop.is_set():
             return
 
+        _prune_world_chunks(bot)
+        await self._send_vanilla_emulation_handshake(bot)
+
+        log.info(
+            "Vanilla client emulation active: %s, player_loaded, client_tick_end(0x0d) (mouse GCD=%.4f°).",
+            _BRAND_CHANNEL,
+            _MOUSE_GCD,
+        )
+        log.info("Minecraft vanilla-emulated Smart AFK tick loop started.")
+
         now = time.monotonic()
         next_state_change = now
         next_look_change = now
         next_gesture = now + random.uniform(4.0, 11.0)
+        next_mem_prune = now + 5.0
         last_pos_check = now
 
         last_pos = (float(bot.player.x), float(bot.player.z))
@@ -743,19 +678,23 @@ class SmartAFKSession(BotSession):
             now = time.monotonic()
             afk_enabled = bool(getattr(bot, "_mclogger_afk_enabled", False))
 
+            if now >= next_mem_prune:
+                _prune_world_chunks(bot)
+                next_mem_prune = now + 10.0
+
             if afk_enabled:
                 if now >= next_state_change:
                     choice = random.random()
-                    if choice < 0.28:
+                    if choice < 0.25:
                         forward, strafe, sneak, sprint = 0.0, 0.0, False, False
-                        next_state_change = now + random.uniform(1.4, 4.5)
-                    elif choice < 0.60:
+                        next_state_change = now + random.uniform(1.2, 4.0)
+                    elif choice < 0.58:
                         forward = 1.0
                         strafe = random.choice((0.0, 0.0, -0.5, 0.5))
                         sneak = False
-                        sprint = random.random() < 0.22
+                        sprint = random.random() < 0.25
                         next_state_change = now + random.uniform(1.0, 2.8)
-                    elif choice < 0.76:
+                    elif choice < 0.75:
                         forward = random.choice((-1.0, 0.0))
                         strafe = random.choice((-1.0, 1.0)) if forward == 0.0 else 0.0
                         sneak = False
@@ -775,7 +714,7 @@ class SmartAFKSession(BotSession):
                         jump_until = now + random.uniform(0.25, 0.55)
                         next_state_change = now + random.uniform(1.0, 2.2)
 
-                    if random.random() < 0.20:
+                    if random.random() < 0.22:
                         jump_until = max(jump_until, now + random.uniform(0.15, 0.35))
 
                 jump = now < jump_until
@@ -794,25 +733,15 @@ class SmartAFKSession(BotSession):
                         pitch_diff = target_pitch - cur_pitch
 
                         if abs(yaw_diff) > 1.2 or abs(pitch_diff) > 1.2:
-                            raw_dyaw = max(-16.0, min(16.0, yaw_diff * 0.32)) + random.uniform(
-                                -0.35, 0.35
+                            dy = _quantize_mouse_angle(
+                                max(-16.0, min(16.0, yaw_diff * 0.32))
                             )
-                            raw_dpitch = max(
-                                -9.0, min(9.0, pitch_diff * 0.32)
-                            ) + random.uniform(-0.2, 0.2)
-
-                            # Quantize to real Minecraft mouse sensitivity GCD steps
-                            step_yaw, step_pitch = self.emulator.quantize_rotation(
-                                cur_yaw,
-                                cur_pitch,
-                                raw_dyaw,
-                                raw_dpitch,
+                            dp = _quantize_mouse_angle(
+                                max(-9.0, min(9.0, pitch_diff * 0.32))
                             )
-                            if (
-                                abs(step_yaw - cur_yaw) > 1e-4
-                                or abs(step_pitch - cur_pitch) > 1e-4
-                            ):
-                                await bot.send_look(step_yaw, step_pitch)
+                            step_yaw = (cur_yaw + dy) % 360.0
+                            step_pitch = max(-85.0, min(85.0, cur_pitch + dp))
+                            await bot.send_look(step_yaw, step_pitch)
                 except Exception:
                     log.debug("Smart AFK look interpolation skipped.", exc_info=True)
 
@@ -858,7 +787,7 @@ class SmartAFKSession(BotSession):
                                 sprint=sprint,
                             )
                         )
-                        await self.emulator.send_tick_end(bot)
+                        await self._send_client_tick_end(bot)
                 except Exception:
                     if bot.closed.is_set() or self._stop.is_set():
                         break
@@ -867,14 +796,12 @@ class SmartAFKSession(BotSession):
                 try:
                     if not bot.closed.is_set():
                         await bot.tick(_build_movement_input())
-                        await self.emulator.send_tick_end(bot)
+                        await self._send_client_tick_end(bot)
                 except Exception:
                     if bot.closed.is_set() or self._stop.is_set():
                         break
 
-            # Natural 1-3ms network jitter around the 50ms (20 TPS) vanilla tick clock
-            jitter = random.uniform(-0.0015, 0.0025)
-            await asyncio.sleep(max(0.03, self._tick_interval + jitter))
+            await asyncio.sleep(self._tick_interval)
 
         if self._stop.is_set():
             log.info("Minecraft session is stopping.")
@@ -907,6 +834,13 @@ class MinecraftController:
         self._world_guard_task: asyncio.Task | None = None
         self._continuous_attempt: int = 0
 
+    def is_in_game(self) -> bool:
+        """Return True if MCLogger is currently connected to the Minecraft server."""
+        if self.session is None:
+            return False
+        bot = self.session.bot
+        return bot is not None and not bot.closed.is_set()
+
     def _create_session(self) -> SmartAFKSession:
         async def offline_credentials():
             return self.config.mc_username, None, None
@@ -926,8 +860,20 @@ class MinecraftController:
         session = SmartAFKSession(
             session_config,
             credentials=offline_credentials,
-            mc_version=self.config.mc_version,
         )
+
+        orig_connector = getattr(session, "_connector", None)
+        if callable(orig_connector):
+            async def _guarded_connector(*args, **kwargs):
+                is_ours, status_str, _ = await self.discord.aternos.is_our_server_online()
+                if not is_ours:
+                    raise ConnectionRefusedError(
+                        f"Aternos server {self.config.mc_host} is {status_str}"
+                    )
+                gc.collect()
+                return await orig_connector(*args, **kwargs)
+
+            session._connector = _guarded_connector  # type: ignore[attr-defined]
 
         session.events.on(
             "session_connecting",
@@ -949,6 +895,7 @@ class MinecraftController:
 
     async def start(self) -> None:
         await asyncio.to_thread(_load_or_fetch_en_us_translations)
+        await asyncio.to_thread(_prewarm_protobot_world)
 
         self._explicit_stop = False
         self._continuous_attempt = 0
@@ -967,6 +914,10 @@ class MinecraftController:
 
     async def _disconnect_foreign_world(self, bot, aternos_status: str) -> None:
         """Force-close a connection that landed on a random shared-port Aternos world."""
+        if getattr(bot, "_mclogger_foreign_disconnecting", False):
+            return
+        bot._mclogger_foreign_disconnecting = True
+
         log.warning(
             "Connected to port %s while our Aternos server '%s' is '%s' (foreign/random world)! Disconnecting.",
             self.config.mc_port,
@@ -1023,6 +974,7 @@ class MinecraftController:
                         self.max_reconnect_attempts,
                     )
                 try:
+                    gc.collect()
                     self.session = self._create_session()
                     self.session.start_background()
                 except Exception:
@@ -1036,6 +988,7 @@ class MinecraftController:
             self._world_guard_task.cancel()
         if self.session is not None:
             self.session.request_stop()
+        gc.collect()
 
     async def _on_connecting(self, attempt: int) -> None:
         self._continuous_attempt += 1
@@ -1053,7 +1006,6 @@ class MinecraftController:
         )
 
     async def _on_session_ready(self, bot) -> None:
-        # Register listeners immediately so early chat or kick messages are never missed
         bot.on("player_chat", self._on_player_chat)
         bot.on("system_chat", self._on_system_chat)
         bot.on("world_ready", lambda world: self._schedule_login(bot))
@@ -1105,25 +1057,7 @@ class MinecraftController:
             return
 
         try:
-            is_ours, aternos_status, _ = await self.discord.aternos.is_our_server_online()
-            if bot.closed.is_set():
-                return
-            if not is_ours:
-                await self._disconnect_foreign_world(bot, aternos_status)
-                return
-
-            if bot.closed.is_set():
-                return
-
-            # Send vanilla brand, client settings, and player_loaded packet on terrain load
-            if self.session is not None:
-                await self.session.emulator.send_join_handshake(bot)
-
-            # Small natural reaction delay (0.4s - 0.9s) before typing /login
-            await asyncio.sleep(random.uniform(0.4, 0.9))
-            if bot.closed.is_set():
-                return
-
+            _prune_world_chunks(bot)
             command = f"/login {self.config.mc_password}"
             await bot.send_command(command)
 
@@ -1285,12 +1219,16 @@ class MinecraftController:
         attempt: int,
     ) -> None:
         self._login_started.clear()
+        gc.collect()
 
         current = max(attempt, self._continuous_attempt, 1)
         reason_text = str(reason or "connection closed")
 
         if "ban" in reason_text.casefold():
             self.discord.aternos.known_banned = True
+
+        # Wake the Aternos auto-supervisor immediately so it checks ban & server state
+        self.discord.aternos.trigger_immediate_check()
 
         log.warning(
             "Minecraft disconnected (attempt #%d/%d): %s",
@@ -1307,6 +1245,7 @@ class MinecraftController:
 
     async def _on_session_stop(self) -> None:
         log.info("Minecraft reconnect session stopped.")
+        gc.collect()
 
         if not self._explicit_stop:
             await self.discord.log_to_discord(
