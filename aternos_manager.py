@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,11 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class AternosManager:
-    """Session-based Aternos client for /start, /unban, /status, and random-world guard."""
+    """
+    Autonomous Aternos supervisor for the Silly Development backend.
+    Checks whether MCLogger is in-game; if offline/kicked, unbans MCLogger first
+    (if banned) and then attempts to start the Aternos server.
+    """
 
     def __init__(self, config) -> None:
         self.config = config
@@ -63,7 +68,30 @@ class AternosManager:
         self._scraper: Any = None
         self._ajax_token: str | None = None
         self._server_id: str | None = None
+
         self.known_banned: bool = False
+        self.supervisor_state: str = "🟡 Initializing..."
+        self._cooldown_until: float = 0.0
+        self._wake_event = asyncio.Event()
+
+        # Short status cache so minecraft.py and the supervisor do not double-fetch
+        self._cached_status_at: float = 0.0
+        self._cached_is_online: bool = True
+        self._cached_label: str = "unknown"
+        self._cached_port: int | None = None
+
+    def trigger_immediate_check(self) -> None:
+        """Wake the supervisor loop immediately (e.g., right after a disconnect or ban)."""
+        self._wake_event.set()
+
+    async def wait_for_next_cycle(self, timeout: float = 45.0) -> None:
+        """Sleep until timeout expires or trigger_immediate_check() is called."""
+        try:
+            await asyncio.wait_for(self._wake_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._wake_event.clear()
 
     def is_configured(self) -> bool:
         return bool(self.config.aternos_session or _SESSION_FILE.is_file())
@@ -180,7 +208,7 @@ class AternosManager:
             self._ajax_token = self._extract_ajax_token(resp.text)
             if not self._ajax_token:
                 raise RuntimeError(
-                    "Could not extract Aternos AJAX_TOKEN from /server/ (session may be expired)."
+                    "Could not extract Aternos AJAX_TOKEN from /server/."
                 )
 
         sec = self._make_sec(scraper)
@@ -202,7 +230,7 @@ class AternosManager:
 
     def _ensure_logged_in_sync(self, force_refresh: bool = False) -> Any:
         if cloudscraper is None:
-            raise RuntimeError("cloudscraper is not installed yet.")
+            raise RuntimeError("cloudscraper is not installed.")
 
         if (
             not force_refresh
@@ -212,10 +240,13 @@ class AternosManager:
         ):
             return self._scraper
 
-        scraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "mobile": False}
-        )
-        scraper.cookies.set("ATERNOS_LANGUAGE", "en", domain="aternos.org")
+        if self._scraper is None or force_refresh:
+            self._scraper = cloudscraper.create_scraper(
+                browser={"browser": "chrome", "platform": "windows", "mobile": False}
+            )
+            self._scraper.cookies.set("ATERNOS_LANGUAGE", "en", domain="aternos.org")
+
+        scraper = self._scraper
         self._ajax_token = None
 
         session_cookie = ""
@@ -237,9 +268,7 @@ class AternosManager:
             self._server_id = env_server_id
 
         if not session_cookie:
-            raise RuntimeError(
-                "ATERNOS_SESSION is missing in .env. Add your Aternos browser session cookie."
-            )
+            raise RuntimeError("ATERNOS_SESSION is not set in .env.")
 
         scraper.cookies.set("ATERNOS_SESSION", session_cookie, domain="aternos.org")
         if self._server_id:
@@ -247,9 +276,7 @@ class AternosManager:
 
         servers_resp = scraper.get(f"{_BASE_URL}/servers/", timeout=15)
         if self._is_cloudflare_blocked(servers_resp):
-            raise RuntimeError(
-                "Cloudflare blocked this host IP on aternos.org. Try again in a moment."
-            )
+            raise RuntimeError("Cloudflare 503 blocked aternos.org")
 
         if "/go/" in servers_resp.url or "login" in servers_resp.url.lower():
             if _SESSION_FILE.is_file():
@@ -257,10 +284,7 @@ class AternosManager:
                     _SESSION_FILE.unlink()
                 except Exception:
                     pass
-            raise RuntimeError(
-                "ATERNOS_SESSION cookie is expired or invalid. Grab a fresh ATERNOS_SESSION "
-                "cookie from your browser and update .env."
-            )
+            raise RuntimeError("ATERNOS_SESSION cookie is expired or invalid.")
 
         target_sub = self.config.aternos_subdomain.casefold()
         chosen_id = self._server_id
@@ -304,23 +328,13 @@ class AternosManager:
             except Exception:
                 pass
 
-        self._scraper = scraper
         return scraper
-
-    def _run_with_refresh(self, action):
-        try:
-            scraper = self._ensure_logged_in_sync(force_refresh=False)
-            return action(scraper)
-        except RuntimeError:
-            raise
-        except Exception:
-            log.info("Cached Aternos session failed; rebuilding session from .env.")
-            self._scraper = None
-            scraper = self._ensure_logged_in_sync(force_refresh=True)
-            return action(scraper)
 
     def _fetch_server_status_sync(self, scraper: Any) -> dict[str, Any]:
         resp = scraper.get(f"{_BASE_URL}/server/", timeout=15)
+        if self._is_cloudflare_blocked(resp):
+            raise RuntimeError("Cloudflare 503 blocked /server/")
+
         token = self._extract_ajax_token(resp.text)
         if token:
             self._ajax_token = token
@@ -328,10 +342,34 @@ class AternosManager:
         match = _LAST_STATUS_RE.search(resp.text)
         if not match:
             raise RuntimeError("Could not read server status from Aternos page.")
-        return json.loads(match.group(1))
+        info = json.loads(match.group(1))
+
+        label = str(info.get("label") or info.get("class") or "unknown").lower()
+        status_num = info.get("status")
+        raw_port = info.get("port")
+        actual_port = (
+            int(raw_port)
+            if isinstance(raw_port, (int, str)) and str(raw_port).isdigit()
+            else None
+        )
+        is_online = status_num in (1, 2, 3, 10) or label in (
+            "online",
+            "starting",
+            "loading",
+            "preparing",
+        )
+
+        self._cached_status_at = time.monotonic()
+        self._cached_is_online = is_online
+        self._cached_label = label
+        self._cached_port = actual_port
+        return info
 
     def _fetch_banned_players_sync(self, scraper: Any) -> list[str]:
         resp = scraper.get(f"{_BASE_URL}/players/banned-players", timeout=15)
+        if self._is_cloudflare_blocked(resp):
+            raise RuntimeError("Cloudflare 503 blocked /players/banned-players")
+
         names: list[str] = []
         for raw_inner in _BANNED_PLAYER_DIV_RE.findall(resp.text):
             cleaned = _HTML_TAG_RE.sub("", raw_inner).strip()
@@ -343,38 +381,158 @@ class AternosManager:
                 names.append(cleaned)
         return names
 
+    def _run_supervisor_sync(self) -> list[str]:
+        """
+        Execute one full supervisor check synchronously inside a worker thread:
+        1. Log in / reuse session.
+        2. Read server status & banned list.
+        3. Unban MCLogger FIRST if banned.
+        4. Start the Aternos server if offline.
+        """
+        actions: list[str] = []
+        target_username = self.config.mc_username.strip()
+
+        try:
+            scraper = self._ensure_logged_in_sync(force_refresh=False)
+            info = self._fetch_server_status_sync(scraper)
+        except Exception:
+            self._scraper = None
+            scraper = self._ensure_logged_in_sync(force_refresh=True)
+            info = self._fetch_server_status_sync(scraper)
+
+        label = str(info.get("label") or info.get("class") or "unknown").lower()
+        status_num = info.get("status")
+
+        # Step 1: Check ban status and unban MCLogger first if banned
+        banned_players = self._fetch_banned_players_sync(scraper)
+        matched_entry = next(
+            (entry for entry in banned_players if entry.casefold() == target_username.casefold()),
+            None,
+        )
+        is_banned = self.known_banned or (matched_entry is not None)
+        self.known_banned = is_banned
+
+        if is_banned:
+            name_to_remove = matched_entry or target_username
+            resp = self._ajax_request(
+                scraper,
+                "/panel/ajax/players/remove.php",
+                method="POST",
+                data={"list": "ban", "name": name_to_remove},
+            )
+            if self._is_cloudflare_blocked(resp) or resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Cloudflare/HTTP {resp.status_code} blocked auto-unban for {name_to_remove}"
+                )
+            self.known_banned = False
+            actions.append(
+                f"🔓 **Auto-Supervisor:** Unbanned **{name_to_remove}** on Aternos (server was **{label}**)."
+            )
+
+        # Step 2: Start the server if it is currently offline
+        is_active = status_num in (1, 2, 3, 10) or label in (
+            "online",
+            "starting",
+            "loading",
+            "preparing",
+            "queue",
+        )
+        if not is_active:
+            resp = self._ajax_request(
+                scraper,
+                "/panel/ajax/start.php",
+                method="GET",
+                params={"headstart": 0, "access-credits": 0},
+            )
+            if self._is_cloudflare_blocked(resp) or resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Cloudflare/HTTP {resp.status_code} blocked auto-start for {self.config.mc_host}"
+                )
+            data = resp.json() if resp.text.strip().startswith("{") else {}
+
+            if data.get("error") == "eula":
+                self._ajax_request(scraper, "/panel/ajax/eula.php", method="GET")
+                resp = self._ajax_request(
+                    scraper,
+                    "/panel/ajax/start.php",
+                    method="GET",
+                    params={"headstart": 0, "access-credits": 0},
+                )
+                data = resp.json() if resp.text.strip().startswith("{") else {}
+
+            if data.get("error"):
+                self.supervisor_state = f"⚠️ Aternos refused start: `{data.get('error')}`"
+            else:
+                self.supervisor_state = f"🚀 Start signal sent to `{self.config.mc_host}`"
+                actions.append(
+                    f"🚀 **Auto-Supervisor:** Detected **{self.config.mc_host}** was **{label}** and sent start signal."
+                )
+        else:
+            self.supervisor_state = f"🟢 Active (server is **{label}**, waiting for MCLogger join)"
+
+        return actions
+
+    async def run_supervisor_step(self, is_in_game: bool) -> list[str]:
+        """
+        Called periodically by the backend loop.
+        If MCLogger is already in-game, does nothing.
+        Otherwise unbans MCLogger (if banned) and starts the server (if offline).
+        """
+        if is_in_game:
+            self.known_banned = False
+            self.supervisor_state = "🟢 Idle (MCLogger is in-game)"
+            return []
+
+        if not self.is_configured():
+            self.supervisor_state = "⚠️ Disabled (`ATERNOS_SESSION` not set in `.env`)"
+            return []
+
+        now = time.monotonic()
+        if now < self._cooldown_until:
+            remaining = int(self._cooldown_until - now)
+            self.supervisor_state = (
+                f"⏳ Cloudflare 503 cooldown ({remaining}s left — datacenter IP blocked)"
+            )
+            return []
+
+        async with self._lock:
+            try:
+                return await asyncio.to_thread(self._run_supervisor_sync)
+            except Exception as exc:
+                err_str = str(exc)
+                if "503" in err_str or "403" in err_str or "cloudflare" in err_str.lower():
+                    self._cooldown_until = time.monotonic() + 300.0
+                    self.supervisor_state = (
+                        "⚠️ Blocked by Cloudflare 503 on Aternos AJAX (retrying in 5m)"
+                    )
+                    log.warning("Auto-supervisor hit Cloudflare block (%s); cooling down 5m.", err_str)
+                else:
+                    self.supervisor_state = f"⚠️ Supervisor check failed: `{err_str}`"
+                    log.warning("Auto-supervisor check failed: %s", err_str)
+                return []
+
     async def is_our_server_online(self) -> tuple[bool, str, int | None]:
         """Verify whether OUR configured Aternos server is genuinely online right now."""
         if not self.is_configured():
             return True, "unverified", None
 
+        if time.monotonic() - self._cached_status_at < 20.0:
+            return self._cached_is_online, self._cached_label, self._cached_port
+
         async with self._lock:
-            def _op(scraper: Any) -> tuple[bool, str, int | None]:
-                info = self._fetch_server_status_sync(scraper)
-                label = str(info.get("label") or info.get("class") or "unknown").lower()
-                status_num = info.get("status")
-                raw_port = info.get("port")
-                actual_port = (
-                    int(raw_port)
-                    if isinstance(raw_port, (int, str)) and str(raw_port).isdigit()
-                    else None
-                )
-                is_online = status_num in (1, 2, 3, 10) or label in (
-                    "online",
-                    "starting",
-                    "loading",
-                    "preparing",
-                )
-                return is_online, label, actual_port
+            def _op() -> tuple[bool, str, int | None]:
+                scraper = self._ensure_logged_in_sync(force_refresh=False)
+                self._fetch_server_status_sync(scraper)
+                return self._cached_is_online, self._cached_label, self._cached_port
 
             try:
-                return await asyncio.to_thread(self._run_with_refresh, _op)
+                return await asyncio.to_thread(_op)
             except Exception as exc:
                 log.debug("Could not verify Aternos server status: %s", exc)
                 return True, "api_error", None
 
-    async def get_status_report(self) -> tuple[str, str]:
-        """Return (aternos_server_status_line, ban_status_line) for /status."""
+    async def get_status_report(self) -> tuple[str, str, str]:
+        """Return (aternos_server_line, ban_status_line, supervisor_line) for /status."""
         target_username = self.config.mc_username.strip()
 
         if not self.is_configured():
@@ -384,12 +542,14 @@ class AternosManager:
                 else f"🟢 Not Banned (`{target_username}`)"
             )
             return (
-                "⚠️ Not configured (set `ATERNOS_SESSION` in `.env`)",
+                "⚠️ Not configured (`ATERNOS_SESSION` missing)",
                 ban_str,
+                self.supervisor_state,
             )
 
         async with self._lock:
-            def _op(scraper: Any) -> tuple[str, str]:
+            def _op() -> tuple[str, str, str]:
+                scraper = self._ensure_logged_in_sync(force_refresh=False)
                 info = self._fetch_server_status_sync(scraper)
                 label = str(info.get("label") or info.get("class") or "unknown").lower()
                 status_num = info.get("status")
@@ -414,18 +574,15 @@ class AternosManager:
                 self.known_banned = is_banned
 
                 if is_banned:
-                    ban_line = (
-                        f"🔴 **BANNED** (`{target_username}` — run `/unban` to fix)"
-                    )
+                    ban_line = f"🔴 **BANNED** (`{target_username}`)"
                 else:
                     ban_line = f"🟢 Not Banned (`{target_username}`)"
 
-                return srv_line, ban_line
+                return srv_line, ban_line, self.supervisor_state
 
             try:
-                return await asyncio.to_thread(self._run_with_refresh, _op)
+                return await asyncio.to_thread(_op)
             except Exception as exc:
-                log.warning("Could not fetch Aternos status report: %s", exc)
                 fallback_ban = (
                     f"🔴 **BANNED** (`{target_username}`)"
                     if self.known_banned
@@ -434,107 +591,5 @@ class AternosManager:
                 return (
                     f"⚠️ Unavailable (`{exc}`)",
                     fallback_ban,
+                    self.supervisor_state,
                 )
-
-    async def start_server(self) -> tuple[bool, str]:
-        """Start the Aternos server if it is currently offline."""
-        async with self._lock:
-            def _op(scraper: Any) -> tuple[bool, str]:
-                info = self._fetch_server_status_sync(scraper)
-                label = str(info.get("label") or info.get("class") or "unknown").lower()
-                status_num = info.get("status")
-
-                if status_num in (1, 2, 3, 10) or label in (
-                    "online",
-                    "starting",
-                    "loading",
-                    "preparing",
-                    "queue",
-                ):
-                    return (
-                        False,
-                        f"ℹ️ Server **{self.config.mc_host}** is already **{label}**.",
-                    )
-
-                resp = self._ajax_request(
-                    scraper,
-                    "/panel/ajax/start.php",
-                    method="GET",
-                    params={"headstart": 0, "access-credits": 0},
-                )
-                data = resp.json() if resp.text.strip().startswith("{") else {}
-
-                if data.get("error") == "eula":
-                    self._ajax_request(scraper, "/panel/ajax/eula.php", method="GET")
-                    resp = self._ajax_request(
-                        scraper,
-                        "/panel/ajax/start.php",
-                        method="GET",
-                        params={"headstart": 0, "access-credits": 0},
-                    )
-                    data = resp.json() if resp.text.strip().startswith("{") else {}
-
-                if data.get("error"):
-                    return (
-                        False,
-                        f"⚠️ Aternos could not start the server: `{data.get('error')}`",
-                    )
-
-                return (
-                    True,
-                    f"🚀 Start signal sent to **{self.config.mc_host}**! "
-                    f"MCLogger will automatically connect once it finishes booting.",
-                )
-
-            try:
-                return await asyncio.to_thread(self._run_with_refresh, _op)
-            except Exception as exc:
-                log.exception("Aternos /start failed.")
-                return False, f"⚠️ Failed to start Aternos server: `{exc}`"
-
-    async def unban_mclogger(self) -> tuple[bool, str]:
-        """Unban ONLY MCLogger on Aternos (works whether the server is online or offline)."""
-        target_username = self.config.mc_username.strip()
-
-        async with self._lock:
-            def _op(scraper: Any) -> tuple[bool, str]:
-                info = self._fetch_server_status_sync(scraper)
-                label = str(info.get("label") or info.get("class") or "unknown").lower()
-
-                banned_players = self._fetch_banned_players_sync(scraper)
-                matched_entry = None
-                for entry in banned_players:
-                    if entry.casefold() == target_username.casefold():
-                        matched_entry = entry
-                        break
-
-                if matched_entry is None and not self.known_banned:
-                    return (
-                        False,
-                        f"ℹ️ **{target_username}** is not currently banned on Aternos "
-                        f"(server is **{label}**).",
-                    )
-
-                name_to_remove = matched_entry or target_username
-                resp = self._ajax_request(
-                    scraper,
-                    "/panel/ajax/players/remove.php",
-                    method="POST",
-                    data={"list": "ban", "name": name_to_remove},
-                )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Aternos returned HTTP {resp.status_code}")
-
-                self.known_banned = False
-
-                return (
-                    True,
-                    f"✅ Unbanned **{name_to_remove}** on Aternos "
-                    f"(server status: **{label}**).",
-                )
-
-            try:
-                return await asyncio.to_thread(self._run_with_refresh, _op)
-            except Exception as exc:
-                log.exception("Aternos /unban failed.")
-                return False, f"⚠️ Failed to unban **{target_username}**: `{exc}`"
