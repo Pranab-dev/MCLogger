@@ -16,7 +16,7 @@ from minecraft import MinecraftController
 
 log = logging.getLogger("mclogger.discord")
 
-BOT_ACTIVITY_NAME = "Nexus SMP!"
+BOT_ACTIVITY_NAME = "Playing Nexus SMP!"
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
